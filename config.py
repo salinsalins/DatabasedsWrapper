@@ -1,7 +1,12 @@
-# Конфигурация прокси-сервера, таймаутов и уведомлений Tango
+# Конфигурация прокси-сервера, таймаутов, API управления и уведомлений Tango
 
 PROXY_HOST = "0.0.0.0"
 PROXY_PORT = 10001
+
+# Локальный HTTP API для внешнего управления работающим прокси
+CONTROL_ENABLED = True
+CONTROL_HOST = "127.0.0.1"
+CONTROL_PORT = 10003
 
 DB1_HOST = "127.0.0.1"
 DB1_PORT = 10000
@@ -16,11 +21,11 @@ RECONNECT_TIMEOUT = 5.0
 
 # Настройки уведомлений в Tango
 TANGO_NOTIFY_ENABLED = True
-TANGO_DEVICE_NAME = "sys/dual_proxy/1"  # Имя устройства, куда пишутся атрибуты
+TANGO_DEVICE_NAME = "sys/dual_proxy/1"
 TANGO_ATTR_DB1_ALIVE = "DB1_Alive"
 TANGO_ATTR_DB2_ALIVE = "DB2_Alive"
 TANGO_ATTR_STATUS_MSG = "ProxyStatusMessage"
-TANGO_SYNC_INTERVAL = 10.0  # Период фоновой сверки/повтора записи в Tango (сек)
+TANGO_SYNC_INTERVAL = 10.0
 
 # Локальный статусный файл в RAM-диске (оставьте None, чтобы отключить)
 STATUS_FILE_PATH = "/dev/shm/tango_dual_proxy_status.json"

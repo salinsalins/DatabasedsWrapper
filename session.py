@@ -23,13 +23,23 @@ from monitor import ProxyMonitor
 logger = logging.getLogger("TangoDualProxy")
 
 
+class RuntimeConfig:
+    # Динамические настройки прокси, изменяемые командами управления на лету
+    def __init__(self):
+        self.t1_failover_timeout: float = T1_FAILOVER_TIMEOUT
+        self.db1_max_timeout: float = DB1_MAX_TIMEOUT
+        self.db2_max_timeout: float = DB2_MAX_TIMEOUT
+        self.reconnect_timeout: float = RECONNECT_TIMEOUT
+        # Режим маршрутизации ответов: "AUTO", "DB1" или "DB2"
+        self.forced_db: str = "AUTO"
+
+
 class ServerChannel:
     # Состояние соединения и диагностика сбоев для DB1 или DB2
-    def __init__(self, name: str, host: str, port: int, max_timeout: float):
+    def __init__(self, name: str, host: str, port: int):
         self.name = name
         self.host = host
         self.port = port
-        self.max_timeout = max_timeout
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
         self.alive: bool = False
@@ -50,7 +60,7 @@ class ServerChannel:
 
 
 class RequestContext:
-    # Контекст жизненного цикла одного GIOP-запроса (ожидание DB1/DB2, failover и сверка)
+    # Контекст жизненного цикла одного GIOP-запроса
     def __init__(self, req_id: int):
         self.req_id = req_id
         self.db1_reply: bytes | None = None
@@ -68,17 +78,30 @@ class ClientSession:
         client_reader: asyncio.StreamReader,
         client_writer: asyncio.StreamWriter,
         monitor: ProxyMonitor,
+        runtime_cfg: RuntimeConfig,
+        active_sessions: set["ClientSession"],
     ):
         self.client_reader = client_reader
         self.client_writer = client_writer
         self.client_addr = client_writer.get_extra_info("peername")
         self.monitor = monitor
-        self.db1 = ServerChannel("DB1", DB1_HOST, DB1_PORT, DB1_MAX_TIMEOUT)
-        self.db2 = ServerChannel("DB2", DB2_HOST, DB2_PORT, DB2_MAX_TIMEOUT)
+        self.runtime_cfg = runtime_cfg
+        self.active_sessions = active_sessions
+        self.db1 = ServerChannel("DB1", DB1_HOST, DB1_PORT)
+        self.db2 = ServerChannel("DB2", DB2_HOST, DB2_PORT)
         self.pending: dict[int, RequestContext] = {}
         self.lock = asyncio.Lock()
         self.bg_tasks: set[asyncio.Task] = set()
         self.closed = False
+        self._skip_reconnect_sleep: set[str] = set()
+
+    async def force_reconnect(self, target: str):
+        # Принудительно закрывает указанный канал(ы) и будит цикл реконнекта без ожидания таймаута
+        targets = ("DB1", "DB2") if target == "ALL" else (target,)
+        for name in targets:
+            ch = self.db1 if name == "DB1" else self.db2
+            self._skip_reconnect_sleep.add(name)
+            await self._handle_channel_death(ch, "Forced reconnect requested via control command")
 
     async def _send_to_client(self, packet: bytes):
         if not self.client_writer.is_closing():
@@ -107,7 +130,6 @@ class ClientSession:
             logger.info(f"[{self.client_addr}] OK [req_id={ctx.req_id}] - replies match")
 
     async def _handle_channel_death(self, ch: ServerChannel, reason: str):
-        # Обновляет состояние канала, уведомляет монитор и переключает ожидающие запросы
         async with self.lock:
             if not ch.alive:
                 return
@@ -115,7 +137,7 @@ class ClientSession:
             self.monitor.report_down(ch.name, reason)
             logger.error(
                 f"[{self.client_addr}] {ch.name} DISCONNECTED! Reason: {reason}. "
-                f"Will attempt reconnect every {RECONNECT_TIMEOUT}s."
+                f"Will attempt reconnect every {self.runtime_cfg.reconnect_timeout}s."
             )
 
             for req_id, ctx in list(self.pending.items()):
@@ -142,9 +164,19 @@ class ClientSession:
                 )
 
     async def manage_request_lifecycle(self, ctx: RequestContext):
-        if self.db1.alive:
+        t1_timeout = self.runtime_cfg.t1_failover_timeout
+        forced = self.runtime_cfg.forced_db
+
+        # Если принудительно выбран DB2, сразу разрешаем отдавать его ответ без ожидания T1
+        if forced == "DB2" and self.db2.alive:
+            async with self.lock:
+                ctx.t1_expired = True
+                if not ctx.sent_to_client and ctx.db2_reply is not None:
+                    ctx.sent_to_client = True
+                    await self._send_to_client(ctx.db2_reply)
+        elif self.db1.alive:
             try:
-                await asyncio.wait_for(ctx.db1_done_event.wait(), timeout=T1_FAILOVER_TIMEOUT)
+                await asyncio.wait_for(ctx.db1_done_event.wait(), timeout=t1_timeout)
             except asyncio.TimeoutError:
                 pass
 
@@ -155,7 +187,7 @@ class ClientSession:
                     ctx.sent_to_client = True
                     reason = self.db1.diagnose_timeout()
                     logger.warning(
-                        f"[{self.client_addr}] DB1 unavailable/slow (> {T1_FAILOVER_TIMEOUT}s) for [req_id={ctx.req_id}] "
+                        f"[{self.client_addr}] DB1 unavailable/slow (> {t1_timeout}s) for [req_id={ctx.req_id}] "
                         f"({reason}). Forwarding DB2 reply."
                     )
                     await self._send_to_client(ctx.db2_reply)
@@ -174,8 +206,8 @@ class ClientSession:
                     )
                     return
 
-        max_wait = max(DB1_MAX_TIMEOUT, DB2_MAX_TIMEOUT)
-        remaining = max(0.0, max_wait - T1_FAILOVER_TIMEOUT)
+        max_wait = max(self.runtime_cfg.db1_max_timeout, self.runtime_cfg.db2_max_timeout)
+        remaining = max(0.0, max_wait - t1_timeout)
 
         try:
             await asyncio.wait_for(ctx.both_done_event.wait(), timeout=remaining)
@@ -252,10 +284,13 @@ class ClientSession:
                 )
                 return
 
+            forced = self.runtime_cfg.forced_db
+
             if ch is self.db1:
                 ctx.db1_reply = packet
                 ctx.db1_done_event.set()
-                if not ctx.sent_to_client:
+                can_send_db1 = (forced != "DB2") or (not self.db2.alive)
+                if not ctx.sent_to_client and can_send_db1:
                     ctx.sent_to_client = True
                     await self._send_to_client(packet)
                 elif ctx.t1_expired:
@@ -263,12 +298,14 @@ class ClientSession:
 
             elif ch is self.db2:
                 ctx.db2_reply = packet
-                if (ctx.t1_expired or not self.db1.alive) and not ctx.sent_to_client:
+                can_send_db2 = (forced == "DB2") or ctx.t1_expired or (not self.db1.alive)
+                if can_send_db2 and not ctx.sent_to_client:
                     ctx.sent_to_client = True
-                    logger.warning(
-                        f"[{self.client_addr}] Forwarding DB2 reply for [req_id={req_id}] "
-                        f"(DB1 status: {self.db1.diagnose_timeout()})."
-                    )
+                    if forced != "DB2":
+                        logger.warning(
+                            f"[{self.client_addr}] Forwarding DB2 reply for [req_id={req_id}] "
+                            f"(DB1 status: {self.db1.diagnose_timeout()})."
+                        )
                     await self._send_to_client(packet)
 
             both_replied = (ctx.db1_reply is not None and ctx.db2_reply is not None)
@@ -336,14 +373,21 @@ class ClientSession:
             pass
 
     async def pipe_db_to_proxy(self, ch: ServerChannel):
-        # Читает ответы от БД; при обрыве переходит в цикл реконнекта через RECONNECT_TIMEOUT
         while not self.closed:
             if not ch.alive:
-                delay = RECONNECT_TIMEOUT + random.uniform(0.0, 0.5)
-                await asyncio.sleep(delay)
+                if ch.name in self._skip_reconnect_sleep:
+                    self._skip_reconnect_sleep.discard(ch.name)
+                else:
+                    delay = self.runtime_cfg.reconnect_timeout + random.uniform(0.0, 0.5)
+                    await asyncio.sleep(delay)
                 if self.closed:
                     break
-                await self._connect_channel(ch, ch.max_timeout, is_reconnect=True)
+                max_to = (
+                    self.runtime_cfg.db1_max_timeout
+                    if ch is self.db1
+                    else self.runtime_cfg.db2_max_timeout
+                )
+                await self._connect_channel(ch, max_to, is_reconnect=True)
                 if not ch.alive:
                     continue
 
@@ -399,33 +443,36 @@ class ClientSession:
             logger.error(f"[{self.client_addr}] {'Reconnect' if is_reconnect else 'Connect'} failed for {ch.name}: {reason}")
 
     async def run(self):
-        logger.info(f"New connection from {self.client_addr}")
+        self.active_sessions.add(self)
+        logger.info(f"New connection from {self.client_addr} (active={len(self.active_sessions)})")
 
-        await asyncio.gather(
-            self._connect_channel(self.db1, DB1_MAX_TIMEOUT),
-            self._connect_channel(self.db2, DB2_MAX_TIMEOUT),
-        )
-
-        if not self.db1.alive and not self.db2.alive:
-            logger.critical(
-                f"[{self.client_addr}] [MEGA-ERROR] Both DB servers unreachable! "
-                f"DB1: [{self.db1.fail_reason}] | DB2: [{self.db2.fail_reason}]"
+        try:
+            await asyncio.gather(
+                self._connect_channel(self.db1, self.runtime_cfg.db1_max_timeout),
+                self._connect_channel(self.db2, self.runtime_cfg.db2_max_timeout),
             )
-            self.client_writer.close()
-            return
 
-        client_task = asyncio.create_task(self.pipe_client_to_dbs())
-        db1_task = asyncio.create_task(self.pipe_db_to_proxy(self.db1))
-        db2_task = asyncio.create_task(self.pipe_db_to_proxy(self.db2))
+            if not self.db1.alive and not self.db2.alive:
+                logger.critical(
+                    f"[{self.client_addr}] [MEGA-ERROR] Both DB servers unreachable! "
+                    f"DB1: [{self.db1.fail_reason}] | DB2: [{self.db2.fail_reason}]"
+                )
+                self.client_writer.close()
+                return
 
-        await client_task
-        self.closed = True
+            client_task = asyncio.create_task(self.pipe_client_to_dbs())
+            db1_task = asyncio.create_task(self.pipe_db_to_proxy(self.db1))
+            db2_task = asyncio.create_task(self.pipe_db_to_proxy(self.db2))
 
-        for task in (db1_task, db2_task, *self.bg_tasks):
-            task.cancel()
+            await client_task
+            self.closed = True
 
-        for w in (self.db1.writer, self.db2.writer, self.client_writer):
-            if w and not w.is_closing():
-                w.close()
+            for task in (db1_task, db2_task, *self.bg_tasks):
+                task.cancel()
 
-        logger.info(f"Connection from {self.client_addr} closed")
+            for w in (self.db1.writer, self.db2.writer, self.client_writer):
+                if w and not w.is_closing():
+                    w.close()
+        finally:
+            self.active_sessions.discard(self)
+            logger.info(f"Connection from {self.client_addr} closed (active={len(self.active_sessions)})")

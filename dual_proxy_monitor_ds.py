@@ -1,5 +1,7 @@
+import json
 import logging
-from tango import AttrWriteType, DevState, DispLevel
+import urllib.request
+from tango import AttrWriteType, DevState
 from tango.server import Device, attribute, command, device_property
 
 logging.basicConfig(
@@ -11,12 +13,18 @@ logger = logging.getLogger("DualProxyMonitorDS")
 
 
 class DualProxyMonitor(Device):
-    # Tango Device Server для приема и публикации статуса серверов DB1 и DB2 от GIOP Dual Proxy
+    # Tango Device Server для мониторинга и управления GIOP Dual Proxy
 
     StatusFilePath = device_property(
         dtype=str,
         default_value="/dev/shm/tango_dual_proxy_status.json",
-        doc="Резервный путь к JSON-файлу статуса прокси (опционально)",
+        doc="Резервный путь к JSON-файлу статуса прокси",
+    )
+
+    ProxyControlUrl = device_property(
+        dtype=str,
+        default_value="http://127.0.0.1:10003/command",
+        doc="URL HTTP API управления работающим прокси",
     )
 
     def init_device(self):
@@ -25,13 +33,23 @@ class DualProxyMonitor(Device):
         self._db2_alive = True
         self._proxy_status_msg = "Initialized (waiting for proxy status update)"
 
-        # Включаем change_event, чтобы клиенты (Taurus/PyQt/архиваторы) могли подписываться без поллинга
         self.set_change_event("DB1_Alive", True, False)
         self.set_change_event("DB2_Alive", True, False)
         self.set_change_event("ProxyStatusMessage", True, False)
 
         self._update_device_state()
         logger.info(f"Device {self.get_name()} initialized.")
+
+    def _send_proxy_cmd(self, payload: dict) -> str:
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            self.ProxyControlUrl,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            return resp.read().decode("utf-8")
 
     def _update_device_state(self):
         if not self._db1_alive and not self._db2_alive:
@@ -61,7 +79,6 @@ class DualProxyMonitor(Device):
         self._update_device_state()
         if changed:
             self.push_change_event("DB1_Alive", self._db1_alive)
-            logger.info(f"DB1_Alive updated -> {self._db1_alive}")
 
     @attribute(
         dtype=bool,
@@ -80,7 +97,6 @@ class DualProxyMonitor(Device):
         self._update_device_state()
         if changed:
             self.push_change_event("DB2_Alive", self._db2_alive)
-            logger.info(f"DB2_Alive updated -> {self._db2_alive}")
 
     @attribute(
         dtype=str,
@@ -99,7 +115,6 @@ class DualProxyMonitor(Device):
         self._update_device_state()
         if changed:
             self.push_change_event("ProxyStatusMessage", self._proxy_status_msg)
-            logger.info(f"ProxyStatusMessage updated -> {self._proxy_status_msg}")
 
     @command(doc_in="Сбросить состояние атрибутов в номинальное (True/ON)")
     def ResetStatus(self):
@@ -110,7 +125,31 @@ class DualProxyMonitor(Device):
         self.push_change_event("DB1_Alive", self._db1_alive)
         self.push_change_event("DB2_Alive", self._db2_alive)
         self.push_change_event("ProxyStatusMessage", self._proxy_status_msg)
-        logger.info("Status manually reset via ResetStatus command.")
+
+    @command(
+        dtype_in=str,
+        dtype_out=str,
+        doc_in="Режим маршрутизации ответов прокси: AUTO, DB1 или DB2",
+        doc_out="JSON-ответ прокси",
+    )
+    def ForceDB(self, target: str) -> str:
+        return self._send_proxy_cmd({"cmd": "force_db", "target": target})
+
+    @command(
+        dtype_in=str,
+        dtype_out=str,
+        doc_in="Принудительный реконнект прокси к БД: ALL, DB1 или DB2",
+        doc_out="JSON-ответ прокси",
+    )
+    def ForceReconnect(self, target: str) -> str:
+        return self._send_proxy_cmd({"cmd": "reconnect", "target": target})
+
+    @command(
+        dtype_out=str,
+        doc_out="Полный диагностический JSON-статус работающего прокси",
+    )
+    def GetProxyStatus(self) -> str:
+        return self._send_proxy_cmd({"cmd": "status"})
 
 
 if __name__ == "__main__":

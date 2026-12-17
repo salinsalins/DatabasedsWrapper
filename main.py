@@ -2,14 +2,18 @@ import asyncio
 import logging
 
 from config import (
+    CONTROL_ENABLED,
+    CONTROL_HOST,
+    CONTROL_PORT,
     PROXY_HOST,
     PROXY_PORT,
     STATUS_FILE_PATH,
     TANGO_DEVICE_NAME,
     TANGO_NOTIFY_ENABLED,
 )
+from control import ControlServer
 from monitor import ProxyMonitor, TangoNotifier
-from session import ClientSession
+from session import ClientSession, RuntimeConfig
 
 logging.basicConfig(
     level=logging.INFO,
@@ -22,25 +26,44 @@ logger = logging.getLogger("TangoDualProxy")
 async def main():
     tango_notifier = TangoNotifier(TANGO_DEVICE_NAME) if TANGO_NOTIFY_ENABLED else None
     monitor = ProxyMonitor(status_file=STATUS_FILE_PATH, tango_notifier=tango_notifier)
+    runtime_cfg = RuntimeConfig()
+    active_sessions: set[ClientSession] = set()
+    shutdown_event = asyncio.Event()
 
     sync_task = asyncio.create_task(monitor.periodic_sync_loop())
 
+    control_server = None
+    if CONTROL_ENABLED:
+        control_server = ControlServer(
+            CONTROL_HOST,
+            CONTROL_PORT,
+            monitor,
+            runtime_cfg,
+            active_sessions,
+            shutdown_event,
+        )
+        await control_server.start()
+
     server = await asyncio.start_server(
-        lambda r, w: ClientSession(r, w, monitor).run(),
+        lambda r, w: ClientSession(r, w, monitor, runtime_cfg, active_sessions).run(),
         PROXY_HOST,
         PROXY_PORT,
         reuse_address=True
     )
     logger.info(f"Dual proxy started on {PROXY_HOST}:{PROXY_PORT}")
+
     try:
         async with server:
-            await server.serve_forever()
+            await shutdown_event.wait()
     finally:
         sync_task.cancel()
+        if control_server:
+            await control_server.stop()
+        logger.info("Dual proxy stopped.")
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        logger.info("Proxy stopped.")
+        logger.info("Proxy stopped by keyboard interrupt.")
