@@ -1,6 +1,17 @@
 import asyncio
+import json
 import logging
+import os
+import random
 import struct
+import time
+
+try:
+    import tango
+    HAS_TANGO = True
+except ImportError:
+    tango = None
+    HAS_TANGO = False
 
 logging.basicConfig(
     level=logging.INFO,
@@ -21,6 +32,18 @@ DB2_PORT = 10000
 T1_FAILOVER_TIMEOUT = 1.0
 DB1_MAX_TIMEOUT = 3.0
 DB2_MAX_TIMEOUT = 3.0
+RECONNECT_TIMEOUT = 5.0
+
+# Настройки уведомлений в Tango
+TANGO_NOTIFY_ENABLED = True
+TANGO_DEVICE_NAME = "sys/dual_proxy/1"  # Имя устройства, куда пишутся атрибуты
+TANGO_ATTR_DB1_ALIVE = "DB1_Alive"
+TANGO_ATTR_DB2_ALIVE = "DB2_Alive"
+TANGO_ATTR_STATUS_MSG = "ProxyStatusMessage"
+TANGO_SYNC_INTERVAL = 10.0  # Период фоновой сверки/повтора записи в Tango (сек)
+
+# Локальный статусный файл в RAM-диске (оставьте None, чтобы отключить)
+STATUS_FILE_PATH = "/dev/shm/tango_dual_proxy_status.json"
 
 GIOP_MSG_TYPES = {
     0: "Request",
@@ -32,6 +55,131 @@ GIOP_MSG_TYPES = {
     6: "MessageError",
     7: "Fragment",
 }
+
+
+class TangoNotifier:
+    # Синхронный клиент для записи статуса БД в атрибуты Tango Device Server
+    def __init__(self, device_name: str):
+        self.device_name = device_name
+        self.proxy = None
+
+    def _ensure_proxy(self):
+        if not HAS_TANGO:
+            return None
+        if self.proxy is None:
+            dev = tango.DeviceProxy(self.device_name)
+            dev.set_timeout_millis(2000)
+            self.proxy = dev
+        return self.proxy
+
+    def push_status_sync(self, db1_alive: bool | None, db2_alive: bool | None, summary_msg: str) -> bool:
+        if not HAS_TANGO:
+            logger.warning("PyTango is not installed; skipping Tango attribute notification.")
+            return False
+
+        try:
+            dev = self._ensure_proxy()
+            attrs = []
+            if db1_alive is not None:
+                attrs.append((TANGO_ATTR_DB1_ALIVE, bool(db1_alive)))
+            if db2_alive is not None:
+                attrs.append((TANGO_ATTR_DB2_ALIVE, bool(db2_alive)))
+            if TANGO_ATTR_STATUS_MSG:
+                attrs.append((TANGO_ATTR_STATUS_MSG, summary_msg))
+
+            if attrs:
+                dev.write_attributes(attrs)
+            logger.info(f"Updated Tango attributes on {self.device_name}: DB1={db1_alive}, DB2={db2_alive}")
+            return True
+        except Exception as e:
+            # Сбрасываем кэш прокси при ошибке, чтобы при следующей попытке переподключиться заново
+            self.proxy = None
+            logger.warning(f"Failed to write Tango attributes to {self.device_name}: {e}")
+            return False
+
+
+class ProxyMonitor:
+    # Агрегирует состояние DB1/DB2 по всем сессиям и синхронизирует статус с Tango и JSON-файлом
+    def __init__(self, status_file: str | None = None, tango_notifier: TangoNotifier | None = None):
+        self.status_file = status_file
+        self.tango_notifier = tango_notifier
+        self.dirty = False
+        self._push_in_progress = False
+        self.state = {
+            "DB1": {"alive": None, "reason": "Not initialized", "updated_at": time.time()},
+            "DB2": {"alive": None, "reason": "Not initialized", "updated_at": time.time()},
+        }
+        self._write_status_file()
+
+    def _write_status_file(self):
+        if not self.status_file:
+            return
+        payload = {
+            "timestamp": time.time(),
+            "both_dead": (self.state["DB1"]["alive"] is False and self.state["DB2"]["alive"] is False),
+            "servers": self.state,
+        }
+        tmp_path = f"{self.status_file}.tmp.{os.getpid()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, self.status_file)
+        except OSError as e:
+            logger.error(f"Failed to write status file {self.status_file}: {e}")
+
+    def _build_summary(self) -> str:
+        s1 = self.state["DB1"]
+        s2 = self.state["DB2"]
+        return f"DB1={s1['alive']} ({s1['reason']}); DB2={s2['alive']} ({s2['reason']})"
+
+    async def flush_to_tango(self):
+        if not self.tango_notifier or self._push_in_progress:
+            return
+        self._push_in_progress = True
+        try:
+            db1_alive = self.state["DB1"]["alive"]
+            db2_alive = self.state["DB2"]["alive"]
+            if db1_alive is None and db2_alive is None:
+                return
+            summary = self._build_summary()
+            loop = asyncio.get_running_loop()
+            ok = await loop.run_in_executor(
+                None, self.tango_notifier.push_status_sync, db1_alive, db2_alive, summary
+            )
+            if ok:
+                self.dirty = False
+        finally:
+            self._push_in_progress = False
+
+    def _schedule_tango_sync(self):
+        self.dirty = True
+        if not self.tango_notifier:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self.flush_to_tango())
+        except RuntimeError:
+            pass
+
+    async def periodic_sync_loop(self):
+        # Фоновая задача: повторяет отправку статуса в Tango, если предыдущая попытка сорвалась
+        while True:
+            await asyncio.sleep(TANGO_SYNC_INTERVAL)
+            if self.dirty:
+                await self.flush_to_tango()
+
+    def _notify_transition(self, db_name: str, alive: bool, reason: str):
+        self.state[db_name] = {"alive": alive, "reason": reason, "updated_at": time.time()}
+        self._write_status_file()
+        self._schedule_tango_sync()
+
+    def report_up(self, db_name: str):
+        if self.state[db_name]["alive"] is not True:
+            self._notify_transition(db_name, True, "Connected")
+
+    def report_down(self, db_name: str, reason: str):
+        if self.state[db_name]["alive"] is not False:
+            self._notify_transition(db_name, False, reason)
 
 
 class CDRReader:
@@ -192,11 +340,12 @@ def extract_request_id(giop_packet: bytes) -> int:
 
 
 class ServerChannel:
-    """Tracks live connection state and failure diagnostics for DB1 or DB2."""
-    def __init__(self, name: str, host: str, port: int):
+    # Состояние соединения и диагностика сбоев для DB1 или DB2
+    def __init__(self, name: str, host: str, port: int, max_timeout: float):
         self.name = name
         self.host = host
         self.port = port
+        self.max_timeout = max_timeout
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
         self.alive: bool = False
@@ -228,15 +377,22 @@ class RequestContext:
 
 
 class ClientSession:
-    def __init__(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter):
+    def __init__(
+        self,
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+        monitor: ProxyMonitor,
+    ):
         self.client_reader = client_reader
         self.client_writer = client_writer
         self.client_addr = client_writer.get_extra_info("peername")
-        self.db1 = ServerChannel("DB1", DB1_HOST, DB1_PORT)
-        self.db2 = ServerChannel("DB2", DB2_HOST, DB2_PORT)
+        self.monitor = monitor
+        self.db1 = ServerChannel("DB1", DB1_HOST, DB1_PORT, DB1_MAX_TIMEOUT)
+        self.db2 = ServerChannel("DB2", DB2_HOST, DB2_PORT, DB2_MAX_TIMEOUT)
         self.pending: dict[int, RequestContext] = {}
         self.lock = asyncio.Lock()
         self.bg_tasks: set[asyncio.Task] = set()
+        self.closed = False
 
     async def _send_to_client(self, packet: bytes):
         if not self.client_writer.is_closing():
@@ -265,12 +421,16 @@ class ClientSession:
             logger.info(f"[{self.client_addr}] OK [req_id={ctx.req_id}] - replies match")
 
     async def _handle_channel_death(self, ch: ServerChannel, reason: str):
-        """Immediately updates channel state and fails over all pending requests without waiting for timeouts."""
+        # Обновляет состояние канала, уведомляет монитор и переключает ожидающие запросы
         async with self.lock:
             if not ch.alive:
                 return
             ch.mark_dead(reason)
-            logger.error(f"[{self.client_addr}] {ch.name} DISCONNECTED! Reason: {reason}")
+            self.monitor.report_down(ch.name, reason)
+            logger.error(
+                f"[{self.client_addr}] {ch.name} DISCONNECTED! Reason: {reason}. "
+                f"Will attempt reconnect every {RECONNECT_TIMEOUT}s."
+            )
 
             for req_id, ctx in list(self.pending.items()):
                 if ch is self.db1:
@@ -314,19 +474,19 @@ class ClientSession:
                     )
                     await self._send_to_client(ctx.db2_reply)
 
-            if (not self.db1.alive and ctx.db2_reply is not None) or (not self.db2.alive and ctx.db1_reply is not None):
-                self.pending.pop(ctx.req_id, None)
-                ctx.both_done_event.set()
-                return
+                if (not self.db1.alive and ctx.db2_reply is not None) or (not self.db2.alive and ctx.db1_reply is not None):
+                    self.pending.pop(ctx.req_id, None)
+                    ctx.both_done_event.set()
+                    return
 
-            if not self.db1.alive and not self.db2.alive:
-                self.pending.pop(ctx.req_id, None)
-                ctx.both_done_event.set()
-                logger.critical(
-                    f"[{self.client_addr}] [MEGA-ERROR] Both servers dead for [req_id={ctx.req_id}]! "
-                    f"DB1: {self.db1.fail_reason} | DB2: {self.db2.fail_reason}"
-                )
-                return
+                if not self.db1.alive and not self.db2.alive:
+                    self.pending.pop(ctx.req_id, None)
+                    ctx.both_done_event.set()
+                    logger.critical(
+                        f"[{self.client_addr}] [MEGA-ERROR] Both servers dead for [req_id={ctx.req_id}]! "
+                        f"DB1: {self.db1.fail_reason} | DB2: {self.db2.fail_reason}"
+                    )
+                    return
 
         max_wait = max(DB1_MAX_TIMEOUT, DB2_MAX_TIMEOUT)
         remaining = max(0.0, max_wait - T1_FAILOVER_TIMEOUT)
@@ -490,41 +650,67 @@ class ClientSession:
             pass
 
     async def pipe_db_to_proxy(self, ch: ServerChannel):
-        if not ch.alive or ch.reader is None:
-            return
-        try:
-            while True:
-                packet = await read_giop_message(ch.reader)
-                try:
-                    await self.handle_reply(ch, packet)
-                except Exception as e:
-                    logger.error(
-                        f"[{self.client_addr}] Non-fatal error handling packet from {ch.name} (len={len(packet)}): {e} | hex={packet.hex()}"
-                    )
-        except asyncio.IncompleteReadError:
-            await self._handle_channel_death(ch, "Connection closed by server (EOF - process crashed or exited)")
-        except ConnectionResetError as e:
-            await self._handle_channel_death(ch, f"Connection reset by peer (TCP RST: {e})")
-        except Exception as e:
-            await self._handle_channel_death(ch, f"Reader fatal error ({type(e).__name__}: {e})")
+        # Читает ответы от БД; при обрыве переходит в цикл реконнекта через RECONNECT_TIMEOUT
+        while not self.closed:
+            if not ch.alive:
+                delay = RECONNECT_TIMEOUT + random.uniform(0.0, 0.5)
+                await asyncio.sleep(delay)
+                if self.closed:
+                    break
+                await self._connect_channel(ch, ch.max_timeout, is_reconnect=True)
+                if not ch.alive:
+                    continue
 
-    async def _connect_channel(self, ch: ServerChannel, timeout: float):
+            try:
+                while ch.alive and not self.closed:
+                    packet = await read_giop_message(ch.reader)
+                    try:
+                        await self.handle_reply(ch, packet)
+                    except Exception as e:
+                        logger.error(
+                            f"[{self.client_addr}] Non-fatal error handling packet from {ch.name} (len={len(packet)}): {e} | hex={packet.hex()}"
+                        )
+            except asyncio.CancelledError:
+                if self.closed:
+                    break
+            except asyncio.IncompleteReadError:
+                await self._handle_channel_death(ch, "Connection closed by server (EOF - process crashed or exited)")
+            except ConnectionResetError as e:
+                await self._handle_channel_death(ch, f"Connection reset by peer (TCP RST: {e})")
+            except Exception as e:
+                if not self.closed:
+                    await self._handle_channel_death(ch, f"Reader fatal error ({type(e).__name__}: {e})")
+
+    async def _connect_channel(self, ch: ServerChannel, timeout: float, is_reconnect: bool = False):
         try:
-            ch.reader, ch.writer = await asyncio.wait_for(
+            reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(ch.host, ch.port), timeout=timeout
             )
-            ch.alive = True
-            ch.fail_reason = "Connected"
-            logger.info(f"[{self.client_addr}] Connected to {ch.name} ({ch.host}:{ch.port})")
+            async with self.lock:
+                ch.reader = reader
+                ch.writer = writer
+                ch.alive = True
+                ch.fail_reason = "Connected"
+                self.monitor.report_up(ch.name)
+            if is_reconnect:
+                logger.warning(f"[{self.client_addr}] [RECOVERY] Reconnected to {ch.name} ({ch.host}:{ch.port})")
+            else:
+                logger.info(f"[{self.client_addr}] Connected to {ch.name} ({ch.host}:{ch.port})")
         except asyncio.TimeoutError:
-            ch.mark_dead(f"TCP connect timeout (> {timeout}s - host unreachable or firewall drop)")
-            logger.error(f"[{self.client_addr}] Failed to connect to {ch.name}: {ch.fail_reason}")
+            reason = f"TCP connect timeout (> {timeout}s - host unreachable or firewall drop)"
+            ch.mark_dead(reason)
+            self.monitor.report_down(ch.name, reason)
+            logger.error(f"[{self.client_addr}] {'Reconnect' if is_reconnect else 'Connect'} failed for {ch.name}: {reason}")
         except ConnectionRefusedError:
-            ch.mark_dead("TCP connection refused (server process down or wrong port)")
-            logger.error(f"[{self.client_addr}] Failed to connect to {ch.name}: {ch.fail_reason}")
+            reason = "TCP connection refused (server process down or wrong port)"
+            ch.mark_dead(reason)
+            self.monitor.report_down(ch.name, reason)
+            logger.error(f"[{self.client_addr}] {'Reconnect' if is_reconnect else 'Connect'} failed for {ch.name}: {reason}")
         except OSError as e:
-            ch.mark_dead(f"Network/OS error ({e.strerror or e})")
-            logger.error(f"[{self.client_addr}] Failed to connect to {ch.name}: {ch.fail_reason}")
+            reason = f"Network/OS error ({e.strerror or e})"
+            ch.mark_dead(reason)
+            self.monitor.report_down(ch.name, reason)
+            logger.error(f"[{self.client_addr}] {'Reconnect' if is_reconnect else 'Connect'} failed for {ch.name}: {reason}")
 
     async def run(self):
         logger.info(f"New connection from {self.client_addr}")
@@ -547,6 +733,7 @@ class ClientSession:
         db2_task = asyncio.create_task(self.pipe_db_to_proxy(self.db2))
 
         await client_task
+        self.closed = True
 
         for task in (db1_task, db2_task, *self.bg_tasks):
             task.cancel()
@@ -559,15 +746,23 @@ class ClientSession:
 
 
 async def main():
+    tango_notifier = TangoNotifier(TANGO_DEVICE_NAME) if TANGO_NOTIFY_ENABLED else None
+    monitor = ProxyMonitor(status_file=STATUS_FILE_PATH, tango_notifier=tango_notifier)
+
+    sync_task = asyncio.create_task(monitor.periodic_sync_loop())
+
     server = await asyncio.start_server(
-        lambda r, w: ClientSession(r, w).run(),
+        lambda r, w: ClientSession(r, w, monitor).run(),
         PROXY_HOST,
         PROXY_PORT,
         reuse_address=True
     )
     logger.info(f"Dual proxy started on {PROXY_HOST}:{PROXY_PORT}")
-    async with server:
-        await server.serve_forever()
+    try:
+        async with server:
+            await server.serve_forever()
+    finally:
+        sync_task.cancel()
 
 
 if __name__ == "__main__":

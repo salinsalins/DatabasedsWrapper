@@ -1,0 +1,431 @@
+import asyncio
+import logging
+import random
+
+from cdr_parser import (
+    extract_clean_tango_reply,
+    extract_request_id,
+    read_giop_message,
+)
+from config import (
+    DB1_HOST,
+    DB1_MAX_TIMEOUT,
+    DB1_PORT,
+    DB2_HOST,
+    DB2_MAX_TIMEOUT,
+    DB2_PORT,
+    GIOP_MSG_TYPES,
+    RECONNECT_TIMEOUT,
+    T1_FAILOVER_TIMEOUT,
+)
+from monitor import ProxyMonitor
+
+logger = logging.getLogger("TangoDualProxy")
+
+
+class ServerChannel:
+    # Состояние соединения и диагностика сбоев для DB1 или DB2
+    def __init__(self, name: str, host: str, port: int, max_timeout: float):
+        self.name = name
+        self.host = host
+        self.port = port
+        self.max_timeout = max_timeout
+        self.reader: asyncio.StreamReader | None = None
+        self.writer: asyncio.StreamWriter | None = None
+        self.alive: bool = False
+        self.fail_reason: str = "Not initialized"
+
+    def mark_dead(self, reason: str):
+        self.alive = False
+        self.fail_reason = reason
+        if self.writer and not self.writer.is_closing():
+            self.writer.close()
+
+    def diagnose_timeout(self) -> str:
+        if not self.alive:
+            return f"Channel dead ({self.fail_reason})"
+        if self.writer is None or self.writer.is_closing():
+            return "Socket closed locally"
+        return "TCP connection alive, server hung/slow (SQL lock, thread pool blocked, or high CPU)"
+
+
+class RequestContext:
+    # Контекст жизненного цикла одного GIOP-запроса (ожидание DB1/DB2, failover и сверка)
+    def __init__(self, req_id: int):
+        self.req_id = req_id
+        self.db1_reply: bytes | None = None
+        self.db2_reply: bytes | None = None
+        self.sent_to_client: bool = False
+        self.t1_expired: bool = False
+        self.db1_done_event = asyncio.Event()
+        self.both_done_event = asyncio.Event()
+
+
+class ClientSession:
+    # Управляет дублированием GIOP-трафика для одного клиентского TCP-соединения
+    def __init__(
+        self,
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+        monitor: ProxyMonitor,
+    ):
+        self.client_reader = client_reader
+        self.client_writer = client_writer
+        self.client_addr = client_writer.get_extra_info("peername")
+        self.monitor = monitor
+        self.db1 = ServerChannel("DB1", DB1_HOST, DB1_PORT, DB1_MAX_TIMEOUT)
+        self.db2 = ServerChannel("DB2", DB2_HOST, DB2_PORT, DB2_MAX_TIMEOUT)
+        self.pending: dict[int, RequestContext] = {}
+        self.lock = asyncio.Lock()
+        self.bg_tasks: set[asyncio.Task] = set()
+        self.closed = False
+
+    async def _send_to_client(self, packet: bytes):
+        if not self.client_writer.is_closing():
+            self.client_writer.write(packet)
+            await self.client_writer.drain()
+
+    def _compare_replies(self, ctx: RequestContext):
+        try:
+            clean_p1 = extract_clean_tango_reply(ctx.db1_reply)
+            clean_p2 = extract_clean_tango_reply(ctx.db2_reply)
+        except Exception as e:
+            logger.error(
+                f"[{self.client_addr}] Parse error during compare [req_id={ctx.req_id}]: {e}\n"
+                f"  DB1 hex: {ctx.db1_reply.hex()}\n"
+                f"  DB2 hex: {ctx.db2_reply.hex()}"
+            )
+            return
+
+        if clean_p1 != clean_p2:
+            logger.error(
+                f"[{self.client_addr}] REPLY MISMATCH [req_id={ctx.req_id}]!\n"
+                f"  DB1: {clean_p1}\n"
+                f"  DB2: {clean_p2}"
+            )
+        else:
+            logger.info(f"[{self.client_addr}] OK [req_id={ctx.req_id}] - replies match")
+
+    async def _handle_channel_death(self, ch: ServerChannel, reason: str):
+        # Обновляет состояние канала, уведомляет монитор и переключает ожидающие запросы
+        async with self.lock:
+            if not ch.alive:
+                return
+            ch.mark_dead(reason)
+            self.monitor.report_down(ch.name, reason)
+            logger.error(
+                f"[{self.client_addr}] {ch.name} DISCONNECTED! Reason: {reason}. "
+                f"Will attempt reconnect every {RECONNECT_TIMEOUT}s."
+            )
+
+            for req_id, ctx in list(self.pending.items()):
+                if ch is self.db1:
+                    ctx.db1_done_event.set()
+                    if not ctx.sent_to_client and ctx.db2_reply is not None:
+                        ctx.sent_to_client = True
+                        logger.warning(
+                            f"[{self.client_addr}] Immediate failover to DB2 for [req_id={req_id}] due to DB1 disconnect."
+                        )
+                        await self._send_to_client(ctx.db2_reply)
+                    if ctx.db2_reply is not None or not self.db2.alive:
+                        self.pending.pop(req_id, None)
+                        ctx.both_done_event.set()
+                elif ch is self.db2:
+                    if ctx.db1_reply is not None or not self.db1.alive:
+                        self.pending.pop(req_id, None)
+                        ctx.both_done_event.set()
+
+            if not self.db1.alive and not self.db2.alive:
+                logger.critical(
+                    f"[{self.client_addr}] [MEGA-ERROR] BOTH DB1 AND DB2 ARE DEAD! "
+                    f"DB1: {self.db1.fail_reason} | DB2: {self.db2.fail_reason}"
+                )
+
+    async def manage_request_lifecycle(self, ctx: RequestContext):
+        if self.db1.alive:
+            try:
+                await asyncio.wait_for(ctx.db1_done_event.wait(), timeout=T1_FAILOVER_TIMEOUT)
+            except asyncio.TimeoutError:
+                pass
+
+        async with self.lock:
+            if ctx.db1_reply is None:
+                ctx.t1_expired = True
+                if not ctx.sent_to_client and ctx.db2_reply is not None:
+                    ctx.sent_to_client = True
+                    reason = self.db1.diagnose_timeout()
+                    logger.warning(
+                        f"[{self.client_addr}] DB1 unavailable/slow (> {T1_FAILOVER_TIMEOUT}s) for [req_id={ctx.req_id}] "
+                        f"({reason}). Forwarding DB2 reply."
+                    )
+                    await self._send_to_client(ctx.db2_reply)
+
+                if (not self.db1.alive and ctx.db2_reply is not None) or (not self.db2.alive and ctx.db1_reply is not None):
+                    self.pending.pop(ctx.req_id, None)
+                    ctx.both_done_event.set()
+                    return
+
+                if not self.db1.alive and not self.db2.alive:
+                    self.pending.pop(ctx.req_id, None)
+                    ctx.both_done_event.set()
+                    logger.critical(
+                        f"[{self.client_addr}] [MEGA-ERROR] Both servers dead for [req_id={ctx.req_id}]! "
+                        f"DB1: {self.db1.fail_reason} | DB2: {self.db2.fail_reason}"
+                    )
+                    return
+
+        max_wait = max(DB1_MAX_TIMEOUT, DB2_MAX_TIMEOUT)
+        remaining = max(0.0, max_wait - T1_FAILOVER_TIMEOUT)
+
+        try:
+            await asyncio.wait_for(ctx.both_done_event.wait(), timeout=remaining)
+            return
+        except asyncio.TimeoutError:
+            pass
+
+        async with self.lock:
+            if ctx.req_id not in self.pending:
+                return
+            self.pending.pop(ctx.req_id, None)
+
+            has_db1 = ctx.db1_reply is not None
+            has_db2 = ctx.db2_reply is not None
+            db1_diag = self.db1.diagnose_timeout()
+            db2_diag = self.db2.diagnose_timeout()
+
+            if not has_db1 and not has_db2:
+                logger.critical(
+                    f"[{self.client_addr}] [MEGA-ERROR] BOTH SERVERS FAILED/TIMEOUT for [req_id={ctx.req_id}]! "
+                    f"DB1: [{db1_diag}] | DB2: [{db2_diag}]"
+                )
+            elif not has_db1 and has_db2:
+                logger.error(
+                    f"[{self.client_addr}] DB1 HARD TIMEOUT for [req_id={ctx.req_id}]! "
+                    f"Cause: [{db1_diag}]. DB2 reply used."
+                )
+                if not ctx.sent_to_client:
+                    ctx.sent_to_client = True
+                    await self._send_to_client(ctx.db2_reply)
+            elif has_db1 and not has_db2:
+                logger.error(
+                    f"[{self.client_addr}] DB2 HARD TIMEOUT for [req_id={ctx.req_id}]! "
+                    f"Cause: [{db2_diag}]. DB1 reply used."
+                )
+
+    async def handle_reply(self, ch: ServerChannel, packet: bytes):
+        msg_type = packet[7]
+        msg_name = GIOP_MSG_TYPES.get(msg_type, f"Unknown({msg_type})")
+
+        if msg_type == 5:
+            await self._handle_channel_death(ch, "Server sent GIOP CloseConnection (msg_type=5)")
+            if ch is self.db1 and not self.db2.alive:
+                await self._send_to_client(packet)
+            return
+
+        if msg_type == 6:
+            logger.error(f"[{self.client_addr}] {ch.name} sent GIOP MessageError (msg_type=6)!")
+            if ch is self.db1:
+                await self._send_to_client(packet)
+            return
+
+        if msg_type not in (1, 4):
+            logger.info(f"[{self.client_addr}] {ch.name} -> CLIENT control msg: {msg_name}")
+            if ch is self.db1:
+                await self._send_to_client(packet)
+            return
+
+        try:
+            req_id = extract_request_id(packet)
+        except Exception as e:
+            logger.error(
+                f"[{self.client_addr}] Failed to extract req_id from {ch.name} ({msg_name}, len={len(packet)}): {e} | hex={packet.hex()}"
+            )
+            if ch is self.db1:
+                await self._send_to_client(packet)
+            return
+
+        async with self.lock:
+            ctx = self.pending.get(req_id)
+            if ctx is None:
+                logger.warning(
+                    f"[{self.client_addr}] Late {msg_name} from {ch.name} for [req_id={req_id}]"
+                )
+                return
+
+            if ch is self.db1:
+                ctx.db1_reply = packet
+                ctx.db1_done_event.set()
+                if not ctx.sent_to_client:
+                    ctx.sent_to_client = True
+                    await self._send_to_client(packet)
+                elif ctx.t1_expired:
+                    logger.info(f"[{self.client_addr}] DB1 late reply arrived for [req_id={req_id}], comparing.")
+
+            elif ch is self.db2:
+                ctx.db2_reply = packet
+                if (ctx.t1_expired or not self.db1.alive) and not ctx.sent_to_client:
+                    ctx.sent_to_client = True
+                    logger.warning(
+                        f"[{self.client_addr}] Forwarding DB2 reply for [req_id={req_id}] "
+                        f"(DB1 status: {self.db1.diagnose_timeout()})."
+                    )
+                    await self._send_to_client(packet)
+
+            both_replied = (ctx.db1_reply is not None and ctx.db2_reply is not None)
+            single_alive_done = (
+                (ctx.db1_reply is not None and not self.db2.alive) or
+                (ctx.db2_reply is not None and not self.db1.alive)
+            )
+
+            if both_replied:
+                self.pending.pop(req_id, None)
+                ctx.both_done_event.set()
+                self._compare_replies(ctx)
+            elif single_alive_done:
+                self.pending.pop(req_id, None)
+                ctx.both_done_event.set()
+                dead_ch = self.db2 if not self.db2.alive else self.db1
+                logger.info(
+                    f"[{self.client_addr}] [req_id={req_id}] served by {ch.name}; "
+                    f"{dead_ch.name} skipped ({dead_ch.fail_reason})"
+                )
+
+    async def pipe_client_to_dbs(self):
+        try:
+            while True:
+                packet = await read_giop_message(self.client_reader)
+                msg_type = packet[7]
+                msg_name = GIOP_MSG_TYPES.get(msg_type, f"Unknown({msg_type})")
+
+                if msg_type in (0, 3):
+                    try:
+                        req_id = extract_request_id(packet)
+                        ctx = RequestContext(req_id)
+
+                        async with self.lock:
+                            self.pending[req_id] = ctx
+
+                        task = asyncio.create_task(self.manage_request_lifecycle(ctx))
+                        self.bg_tasks.add(task)
+                        task.add_done_callback(self.bg_tasks.discard)
+                    except Exception as e:
+                        logger.error(
+                            f"[{self.client_addr}] Client {msg_name} req_id parse error (len={len(packet)}): {e} | hex={packet.hex()}"
+                        )
+                else:
+                    logger.info(f"[{self.client_addr}] CLIENT -> DBs control msg: {msg_name}")
+
+                if self.db1.alive and self.db1.writer and not self.db1.writer.is_closing():
+                    try:
+                        self.db1.writer.write(packet)
+                        await self.db1.writer.drain()
+                    except (ConnectionResetError, BrokenPipeError, OSError) as e:
+                        await self._handle_channel_death(self.db1, f"Write error ({type(e).__name__}: {e})")
+
+                if DB1_HOST == DB2_HOST and DB1_PORT == DB2_PORT:
+                    await asyncio.sleep(0.01)
+
+                if self.db2.alive and self.db2.writer and not self.db2.writer.is_closing():
+                    try:
+                        self.db2.writer.write(packet)
+                        await self.db2.writer.drain()
+                    except (ConnectionResetError, BrokenPipeError, OSError) as e:
+                        await self._handle_channel_death(self.db2, f"Write error ({type(e).__name__}: {e})")
+
+        except (asyncio.IncompleteReadError, ConnectionResetError):
+            pass
+
+    async def pipe_db_to_proxy(self, ch: ServerChannel):
+        # Читает ответы от БД; при обрыве переходит в цикл реконнекта через RECONNECT_TIMEOUT
+        while not self.closed:
+            if not ch.alive:
+                delay = RECONNECT_TIMEOUT + random.uniform(0.0, 0.5)
+                await asyncio.sleep(delay)
+                if self.closed:
+                    break
+                await self._connect_channel(ch, ch.max_timeout, is_reconnect=True)
+                if not ch.alive:
+                    continue
+
+            try:
+                while ch.alive and not self.closed:
+                    packet = await read_giop_message(ch.reader)
+                    try:
+                        await self.handle_reply(ch, packet)
+                    except Exception as e:
+                        logger.error(
+                            f"[{self.client_addr}] Non-fatal error handling packet from {ch.name} (len={len(packet)}): {e} | hex={packet.hex()}"
+                        )
+            except asyncio.CancelledError:
+                if self.closed:
+                    break
+            except asyncio.IncompleteReadError:
+                await self._handle_channel_death(ch, "Connection closed by server (EOF - process crashed or exited)")
+            except ConnectionResetError as e:
+                await self._handle_channel_death(ch, f"Connection reset by peer (TCP RST: {e})")
+            except Exception as e:
+                if not self.closed:
+                    await self._handle_channel_death(ch, f"Reader fatal error ({type(e).__name__}: {e})")
+
+    async def _connect_channel(self, ch: ServerChannel, timeout: float, is_reconnect: bool = False):
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(ch.host, ch.port), timeout=timeout
+            )
+            async with self.lock:
+                ch.reader = reader
+                ch.writer = writer
+                ch.alive = True
+                ch.fail_reason = "Connected"
+                self.monitor.report_up(ch.name)
+            if is_reconnect:
+                logger.warning(f"[{self.client_addr}] [RECOVERY] Reconnected to {ch.name} ({ch.host}:{ch.port})")
+            else:
+                logger.info(f"[{self.client_addr}] Connected to {ch.name} ({ch.host}:{ch.port})")
+        except asyncio.TimeoutError:
+            reason = f"TCP connect timeout (> {timeout}s - host unreachable or firewall drop)"
+            ch.mark_dead(reason)
+            self.monitor.report_down(ch.name, reason)
+            logger.error(f"[{self.client_addr}] {'Reconnect' if is_reconnect else 'Connect'} failed for {ch.name}: {reason}")
+        except ConnectionRefusedError:
+            reason = "TCP connection refused (server process down or wrong port)"
+            ch.mark_dead(reason)
+            self.monitor.report_down(ch.name, reason)
+            logger.error(f"[{self.client_addr}] {'Reconnect' if is_reconnect else 'Connect'} failed for {ch.name}: {reason}")
+        except OSError as e:
+            reason = f"Network/OS error ({e.strerror or e})"
+            ch.mark_dead(reason)
+            self.monitor.report_down(ch.name, reason)
+            logger.error(f"[{self.client_addr}] {'Reconnect' if is_reconnect else 'Connect'} failed for {ch.name}: {reason}")
+
+    async def run(self):
+        logger.info(f"New connection from {self.client_addr}")
+
+        await asyncio.gather(
+            self._connect_channel(self.db1, DB1_MAX_TIMEOUT),
+            self._connect_channel(self.db2, DB2_MAX_TIMEOUT),
+        )
+
+        if not self.db1.alive and not self.db2.alive:
+            logger.critical(
+                f"[{self.client_addr}] [MEGA-ERROR] Both DB servers unreachable! "
+                f"DB1: [{self.db1.fail_reason}] | DB2: [{self.db2.fail_reason}]"
+            )
+            self.client_writer.close()
+            return
+
+        client_task = asyncio.create_task(self.pipe_client_to_dbs())
+        db1_task = asyncio.create_task(self.pipe_db_to_proxy(self.db1))
+        db2_task = asyncio.create_task(self.pipe_db_to_proxy(self.db2))
+
+        await client_task
+        self.closed = True
+
+        for task in (db1_task, db2_task, *self.bg_tasks):
+            task.cancel()
+
+        for w in (self.db1.writer, self.db2.writer, self.client_writer):
+            if w and not w.is_closing():
+                w.close()
+
+        logger.info(f"Connection from {self.client_addr} closed")
