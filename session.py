@@ -43,15 +43,27 @@ class ServerChannel:
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
         self.alive: bool = False
+        self.idle_closed: bool = False
         self.fail_reason: str = "Not initialized"
+        self.connect_lock = asyncio.Lock()
 
     def mark_dead(self, reason: str):
         self.alive = False
+        self.idle_closed = False
+        self.fail_reason = reason
+        if self.writer and not self.writer.is_closing():
+            self.writer.close()
+
+    def mark_idle_closed(self, reason: str):
+        self.alive = False
+        self.idle_closed = True
         self.fail_reason = reason
         if self.writer and not self.writer.is_closing():
             self.writer.close()
 
     def diagnose_timeout(self) -> str:
+        if self.idle_closed:
+            return f"Channel in idle-closed standby ({self.fail_reason})"
         if not self.alive:
             return f"Channel dead ({self.fail_reason})"
         if self.writer is None or self.writer.is_closing():
@@ -129,9 +141,29 @@ class ClientSession:
         else:
             logger.info(f"[{self.client_addr}] OK [req_id={ctx.req_id}] - replies match")
 
-    async def _handle_channel_death(self, ch: ServerChannel, reason: str):
+    def _has_active_pending_for(self, ch: ServerChannel) -> bool:
+        for ctx in self.pending.values():
+            if ch is self.db1 and ctx.db1_reply is None:
+                return True
+            if ch is self.db2 and ctx.db2_reply is None:
+                return True
+        return False
+
+    async def _handle_idle_close(self, ch: ServerChannel, reason: str):
+        # Штатное закрытие простаивающего соединения со стороны БД без подъёма тревоги в Tango
         async with self.lock:
             if not ch.alive:
+                return
+            ch.mark_idle_closed(reason)
+            self._skip_reconnect_sleep.add(ch.name)
+            logger.info(
+                f"[{self.client_addr}] {ch.name} closed idle connection ({reason}). "
+                f"No alarm raised; will reconnect transparently."
+            )
+
+    async def _handle_channel_death(self, ch: ServerChannel, reason: str):
+        async with self.lock:
+            if not ch.alive and not ch.idle_closed:
                 return
             ch.mark_dead(reason)
             self.monitor.report_down(ch.name, reason)
@@ -157,24 +189,40 @@ class ClientSession:
                         self.pending.pop(req_id, None)
                         ctx.both_done_event.set()
 
-            if not self.db1.alive and not self.db2.alive:
+            if (not self.db1.alive and not self.db1.idle_closed) and (
+                not self.db2.alive and not self.db2.idle_closed
+            ):
                 logger.critical(
                     f"[{self.client_addr}] [MEGA-ERROR] BOTH DB1 AND DB2 ARE DEAD! "
                     f"DB1: {self.db1.fail_reason} | DB2: {self.db2.fail_reason}"
                 )
 
+    async def _ensure_channel_ready(self, ch: ServerChannel) -> bool:
+        # Лениво восстанавливает соединение перед отправкой запроса, если канал был закрыт по простою
+        if ch.alive and ch.writer and not ch.writer.is_closing():
+            return True
+        if not ch.idle_closed:
+            return False
+
+        max_to = (
+            self.runtime_cfg.db1_max_timeout
+            if ch is self.db1
+            else self.runtime_cfg.db2_max_timeout
+        )
+        await self._connect_channel(ch, max_to, is_reconnect=True, from_idle=True)
+        return ch.alive
+
     async def manage_request_lifecycle(self, ctx: RequestContext):
         t1_timeout = self.runtime_cfg.t1_failover_timeout
         forced = self.runtime_cfg.forced_db
 
-        # Если принудительно выбран DB2, сразу разрешаем отдавать его ответ без ожидания T1
-        if forced == "DB2" and self.db2.alive:
+        if forced == "DB2" and (self.db2.alive or self.db2.idle_closed):
             async with self.lock:
                 ctx.t1_expired = True
                 if not ctx.sent_to_client and ctx.db2_reply is not None:
                     ctx.sent_to_client = True
                     await self._send_to_client(ctx.db2_reply)
-        elif self.db1.alive:
+        elif self.db1.alive or self.db1.idle_closed:
             try:
                 await asyncio.wait_for(ctx.db1_done_event.wait(), timeout=t1_timeout)
             except asyncio.TimeoutError:
@@ -192,12 +240,15 @@ class ClientSession:
                     )
                     await self._send_to_client(ctx.db2_reply)
 
-                if (not self.db1.alive and ctx.db2_reply is not None) or (not self.db2.alive and ctx.db1_reply is not None):
+                db1_unavailable = not self.db1.alive and not self.db1.idle_closed
+                db2_unavailable = not self.db2.alive and not self.db2.idle_closed
+
+                if (db1_unavailable and ctx.db2_reply is not None) or (db2_unavailable and ctx.db1_reply is not None):
                     self.pending.pop(ctx.req_id, None)
                     ctx.both_done_event.set()
                     return
 
-                if not self.db1.alive and not self.db2.alive:
+                if db1_unavailable and db2_unavailable:
                     self.pending.pop(ctx.req_id, None)
                     ctx.both_done_event.set()
                     logger.critical(
@@ -249,9 +300,16 @@ class ClientSession:
         msg_name = GIOP_MSG_TYPES.get(msg_type, f"Unknown({msg_type})")
 
         if msg_type == 5:
-            await self._handle_channel_death(ch, "Server sent GIOP CloseConnection (msg_type=5)")
-            if ch is self.db1 and not self.db2.alive:
-                await self._send_to_client(packet)
+            # Если нет активных запросов к этому каналу — это штатный idle-таймаут omniORB
+            async with self.lock:
+                has_pending = self._has_active_pending_for(ch)
+
+            if not has_pending:
+                await self._handle_idle_close(ch, "Server sent GIOP CloseConnection (msg_type=5) while idle")
+            else:
+                await self._handle_channel_death(ch, "Server sent GIOP CloseConnection (msg_type=5) with active requests")
+                if ch is self.db1 and not self.db2.alive and not self.db2.idle_closed:
+                    await self._send_to_client(packet)
             return
 
         if msg_type == 6:
@@ -289,7 +347,7 @@ class ClientSession:
             if ch is self.db1:
                 ctx.db1_reply = packet
                 ctx.db1_done_event.set()
-                can_send_db1 = (forced != "DB2") or (not self.db2.alive)
+                can_send_db1 = (forced != "DB2") or (not self.db2.alive and not self.db2.idle_closed)
                 if not ctx.sent_to_client and can_send_db1:
                     ctx.sent_to_client = True
                     await self._send_to_client(packet)
@@ -298,7 +356,7 @@ class ClientSession:
 
             elif ch is self.db2:
                 ctx.db2_reply = packet
-                can_send_db2 = (forced == "DB2") or ctx.t1_expired or (not self.db1.alive)
+                can_send_db2 = (forced == "DB2") or ctx.t1_expired or (not self.db1.alive and not self.db1.idle_closed)
                 if can_send_db2 and not ctx.sent_to_client:
                     ctx.sent_to_client = True
                     if forced != "DB2":
@@ -309,9 +367,11 @@ class ClientSession:
                     await self._send_to_client(packet)
 
             both_replied = (ctx.db1_reply is not None and ctx.db2_reply is not None)
+            db2_dead = (not self.db2.alive and not self.db2.idle_closed)
+            db1_dead = (not self.db1.alive and not self.db1.idle_closed)
             single_alive_done = (
-                (ctx.db1_reply is not None and not self.db2.alive) or
-                (ctx.db2_reply is not None and not self.db1.alive)
+                (ctx.db1_reply is not None and db2_dead) or
+                (ctx.db2_reply is not None and db1_dead)
             )
 
             if both_replied:
@@ -321,7 +381,7 @@ class ClientSession:
             elif single_alive_done:
                 self.pending.pop(req_id, None)
                 ctx.both_done_event.set()
-                dead_ch = self.db2 if not self.db2.alive else self.db1
+                dead_ch = self.db2 if db2_dead else self.db1
                 logger.info(
                     f"[{self.client_addr}] [req_id={req_id}] served by {ch.name}; "
                     f"{dead_ch.name} skipped ({dead_ch.fail_reason})"
@@ -352,6 +412,12 @@ class ClientSession:
                 else:
                     logger.info(f"[{self.client_addr}] CLIENT -> DBs control msg: {msg_name}")
 
+                # Если канал был закрыт сервером по idle-таймауту, прозрачно поднимаем сокет перед отправкой
+                await asyncio.gather(
+                    self._ensure_channel_ready(self.db1),
+                    self._ensure_channel_ready(self.db2),
+                )
+
                 if self.db1.alive and self.db1.writer and not self.db1.writer.is_closing():
                     try:
                         self.db1.writer.write(packet)
@@ -375,11 +441,15 @@ class ClientSession:
     async def pipe_db_to_proxy(self, ch: ServerChannel):
         while not self.closed:
             if not ch.alive:
-                if ch.name in self._skip_reconnect_sleep:
+                was_idle = ch.idle_closed
+                if ch.name in self._skip_reconnect_sleep or was_idle:
                     self._skip_reconnect_sleep.discard(ch.name)
+                    # Небольшая пауза 50 мс, чтобы сервер успел завершить закрытие старого сокета
+                    await asyncio.sleep(0.05)
                 else:
                     delay = self.runtime_cfg.reconnect_timeout + random.uniform(0.0, 0.5)
                     await asyncio.sleep(delay)
+
                 if self.closed:
                     break
                 max_to = (
@@ -387,7 +457,7 @@ class ClientSession:
                     if ch is self.db1
                     else self.runtime_cfg.db2_max_timeout
                 )
-                await self._connect_channel(ch, max_to, is_reconnect=True)
+                await self._connect_channel(ch, max_to, is_reconnect=True, from_idle=was_idle)
                 if not ch.alive:
                     continue
 
@@ -404,43 +474,64 @@ class ClientSession:
                 if self.closed:
                     break
             except asyncio.IncompleteReadError:
-                await self._handle_channel_death(ch, "Connection closed by server (EOF - process crashed or exited)")
+                async with self.lock:
+                    has_pending = self._has_active_pending_for(ch)
+                if not has_pending:
+                    await self._handle_idle_close(ch, "Connection closed by server at idle (EOF)")
+                else:
+                    await self._handle_channel_death(
+                        ch, "Connection closed by server (EOF - process crashed or exited with pending requests)"
+                    )
             except ConnectionResetError as e:
                 await self._handle_channel_death(ch, f"Connection reset by peer (TCP RST: {e})")
             except Exception as e:
                 if not self.closed:
                     await self._handle_channel_death(ch, f"Reader fatal error ({type(e).__name__}: {e})")
 
-    async def _connect_channel(self, ch: ServerChannel, timeout: float, is_reconnect: bool = False):
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(ch.host, ch.port), timeout=timeout
-            )
-            async with self.lock:
-                ch.reader = reader
-                ch.writer = writer
-                ch.alive = True
-                ch.fail_reason = "Connected"
-                self.monitor.report_up(ch.name)
-            if is_reconnect:
-                logger.warning(f"[{self.client_addr}] [RECOVERY] Reconnected to {ch.name} ({ch.host}:{ch.port})")
-            else:
-                logger.info(f"[{self.client_addr}] Connected to {ch.name} ({ch.host}:{ch.port})")
-        except asyncio.TimeoutError:
-            reason = f"TCP connect timeout (> {timeout}s - host unreachable or firewall drop)"
-            ch.mark_dead(reason)
-            self.monitor.report_down(ch.name, reason)
-            logger.error(f"[{self.client_addr}] {'Reconnect' if is_reconnect else 'Connect'} failed for {ch.name}: {reason}")
-        except ConnectionRefusedError:
-            reason = "TCP connection refused (server process down or wrong port)"
-            ch.mark_dead(reason)
-            self.monitor.report_down(ch.name, reason)
-            logger.error(f"[{self.client_addr}] {'Reconnect' if is_reconnect else 'Connect'} failed for {ch.name}: {reason}")
-        except OSError as e:
-            reason = f"Network/OS error ({e.strerror or e})"
-            ch.mark_dead(reason)
-            self.monitor.report_down(ch.name, reason)
-            logger.error(f"[{self.client_addr}] {'Reconnect' if is_reconnect else 'Connect'} failed for {ch.name}: {reason}")
+    async def _connect_channel(
+        self,
+        ch: ServerChannel,
+        timeout: float,
+        is_reconnect: bool = False,
+        from_idle: bool = False,
+    ):
+        async with ch.connect_lock:
+            if ch.alive and ch.writer and not ch.writer.is_closing():
+                return
+
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(ch.host, ch.port), timeout=timeout
+                )
+                async with self.lock:
+                    ch.reader = reader
+                    ch.writer = writer
+                    ch.alive = True
+                    ch.idle_closed = False
+                    ch.fail_reason = "Connected"
+                    self.monitor.report_up(ch.name)
+
+                if from_idle:
+                    logger.info(f"[{self.client_addr}] Re-established idle connection to {ch.name} ({ch.host}:{ch.port})")
+                elif is_reconnect:
+                    logger.warning(f"[{self.client_addr}] [RECOVERY] Reconnected to {ch.name} ({ch.host}:{ch.port})")
+                else:
+                    logger.info(f"[{self.client_addr}] Connected to {ch.name} ({ch.host}:{ch.port})")
+            except asyncio.TimeoutError:
+                reason = f"TCP connect timeout (> {timeout}s - host unreachable or firewall drop)"
+                ch.mark_dead(reason)
+                self.monitor.report_down(ch.name, reason)
+                logger.error(f"[{self.client_addr}] {'Reconnect' if is_reconnect else 'Connect'} failed for {ch.name}: {reason}")
+            except ConnectionRefusedError:
+                reason = "TCP connection refused (server process down or wrong port)"
+                ch.mark_dead(reason)
+                self.monitor.report_down(ch.name, reason)
+                logger.error(f"[{self.client_addr}] {'Reconnect' if is_reconnect else 'Connect'} failed for {ch.name}: {reason}")
+            except OSError as e:
+                reason = f"Network/OS error ({e.strerror or e})"
+                ch.mark_dead(reason)
+                self.monitor.report_down(ch.name, reason)
+                logger.error(f"[{self.client_addr}] {'Reconnect' if is_reconnect else 'Connect'} failed for {ch.name}: {reason}")
 
     async def run(self):
         self.active_sessions.add(self)
