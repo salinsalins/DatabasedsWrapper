@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import random
+import time
 
 from cdr_parser import (
     extract_clean_tango_reply,
@@ -19,6 +20,7 @@ from config import (
     T1_FAILOVER_TIMEOUT,
 )
 from monitor import ProxyMonitor
+from stats import ProxyStats
 
 logger = logging.getLogger("TangoDualProxy")
 
@@ -30,7 +32,6 @@ class RuntimeConfig:
         self.db1_max_timeout: float = DB1_MAX_TIMEOUT
         self.db2_max_timeout: float = DB2_MAX_TIMEOUT
         self.reconnect_timeout: float = RECONNECT_TIMEOUT
-        # Режим маршрутизации ответов: "AUTO", "DB1" или "DB2"
         self.forced_db: str = "AUTO"
 
 
@@ -72,9 +73,11 @@ class ServerChannel:
 
 
 class RequestContext:
-    # Контекст жизненного цикла одного GIOP-запроса
+    # Контекст жизненного цикла одного GIOP-запроса и таймеры отправки в DB1/DB2
     def __init__(self, req_id: int):
         self.req_id = req_id
+        self.db1_sent_at: float | None = None
+        self.db2_sent_at: float | None = None
         self.db1_reply: bytes | None = None
         self.db2_reply: bytes | None = None
         self.sent_to_client: bool = False
@@ -92,6 +95,7 @@ class ClientSession:
         monitor: ProxyMonitor,
         runtime_cfg: RuntimeConfig,
         active_sessions: set["ClientSession"],
+        stats: ProxyStats,
     ):
         self.client_reader = client_reader
         self.client_writer = client_writer
@@ -99,6 +103,7 @@ class ClientSession:
         self.monitor = monitor
         self.runtime_cfg = runtime_cfg
         self.active_sessions = active_sessions
+        self.stats = stats
         self.db1 = ServerChannel("DB1", DB1_HOST, DB1_PORT)
         self.db2 = ServerChannel("DB2", DB2_HOST, DB2_PORT)
         self.pending: dict[int, RequestContext] = {}
@@ -108,7 +113,6 @@ class ClientSession:
         self._skip_reconnect_sleep: set[str] = set()
 
     async def force_reconnect(self, target: str):
-        # Принудительно закрывает указанный канал(ы) и будит цикл реконнекта без ожидания таймаута
         targets = ("DB1", "DB2") if target == "ALL" else (target,)
         for name in targets:
             ch = self.db1 if name == "DB1" else self.db2
@@ -150,7 +154,6 @@ class ClientSession:
         return False
 
     async def _handle_idle_close(self, ch: ServerChannel, reason: str):
-        # Штатное закрытие простаивающего соединения со стороны БД без подъёма тревоги в Tango
         async with self.lock:
             if not ch.alive:
                 return
@@ -174,6 +177,8 @@ class ClientSession:
 
             for req_id, ctx in list(self.pending.items()):
                 if ch is self.db1:
+                    if ctx.db1_sent_at is not None and ctx.db1_reply is None:
+                        self.stats.db1.record_error()
                     ctx.db1_done_event.set()
                     if not ctx.sent_to_client and ctx.db2_reply is not None:
                         ctx.sent_to_client = True
@@ -185,6 +190,8 @@ class ClientSession:
                         self.pending.pop(req_id, None)
                         ctx.both_done_event.set()
                 elif ch is self.db2:
+                    if ctx.db2_sent_at is not None and ctx.db2_reply is None:
+                        self.stats.db2.record_error()
                     if ctx.db1_reply is not None or not self.db1.alive:
                         self.pending.pop(req_id, None)
                         ctx.both_done_event.set()
@@ -198,7 +205,6 @@ class ClientSession:
                 )
 
     async def _ensure_channel_ready(self, ch: ServerChannel) -> bool:
-        # Лениво восстанавливает соединение перед отправкой запроса, если канал был закрыт по простою
         if ch.alive and ch.writer and not ch.writer.is_closing():
             return True
         if not ch.idle_closed:
@@ -276,6 +282,11 @@ class ClientSession:
             db1_diag = self.db1.diagnose_timeout()
             db2_diag = self.db2.diagnose_timeout()
 
+            if not has_db1 and ctx.db1_sent_at is not None:
+                self.stats.db1.record_timeout()
+            if not has_db2 and ctx.db2_sent_at is not None:
+                self.stats.db2.record_timeout()
+
             if not has_db1 and not has_db2:
                 logger.critical(
                     f"[{self.client_addr}] [MEGA-ERROR] BOTH SERVERS FAILED/TIMEOUT for [req_id={ctx.req_id}]! "
@@ -296,11 +307,11 @@ class ClientSession:
                 )
 
     async def handle_reply(self, ch: ServerChannel, packet: bytes):
+        now = time.perf_counter()
         msg_type = packet[7]
         msg_name = GIOP_MSG_TYPES.get(msg_type, f"Unknown({msg_type})")
 
         if msg_type == 5:
-            # Если нет активных запросов к этому каналу — это штатный idle-таймаут omniORB
             async with self.lock:
                 has_pending = self._has_active_pending_for(ch)
 
@@ -313,6 +324,7 @@ class ClientSession:
             return
 
         if msg_type == 6:
+            self.stats.get_server(ch.name).record_error()
             logger.error(f"[{self.client_addr}] {ch.name} sent GIOP MessageError (msg_type=6)!")
             if ch is self.db1:
                 await self._send_to_client(packet)
@@ -327,6 +339,7 @@ class ClientSession:
         try:
             req_id = extract_request_id(packet)
         except Exception as e:
+            self.stats.get_server(ch.name).record_error()
             logger.error(
                 f"[{self.client_addr}] Failed to extract req_id from {ch.name} ({msg_name}, len={len(packet)}): {e} | hex={packet.hex()}"
             )
@@ -345,6 +358,8 @@ class ClientSession:
             forced = self.runtime_cfg.forced_db
 
             if ch is self.db1:
+                if ctx.db1_sent_at is not None and ctx.db1_reply is None:
+                    self.stats.db1.record_reply((now - ctx.db1_sent_at) * 1000.0)
                 ctx.db1_reply = packet
                 ctx.db1_done_event.set()
                 can_send_db1 = (forced != "DB2") or (not self.db2.alive and not self.db2.idle_closed)
@@ -355,6 +370,8 @@ class ClientSession:
                     logger.info(f"[{self.client_addr}] DB1 late reply arrived for [req_id={req_id}], comparing.")
 
             elif ch is self.db2:
+                if ctx.db2_sent_at is not None and ctx.db2_reply is None:
+                    self.stats.db2.record_reply((now - ctx.db2_sent_at) * 1000.0)
                 ctx.db2_reply = packet
                 can_send_db2 = (forced == "DB2") or ctx.t1_expired or (not self.db1.alive and not self.db1.idle_closed)
                 if can_send_db2 and not ctx.sent_to_client:
@@ -393,6 +410,7 @@ class ClientSession:
                 packet = await read_giop_message(self.client_reader)
                 msg_type = packet[7]
                 msg_name = GIOP_MSG_TYPES.get(msg_type, f"Unknown({msg_type})")
+                ctx: RequestContext | None = None
 
                 if msg_type in (0, 3):
                     try:
@@ -412,7 +430,6 @@ class ClientSession:
                 else:
                     logger.info(f"[{self.client_addr}] CLIENT -> DBs control msg: {msg_name}")
 
-                # Если канал был закрыт сервером по idle-таймауту, прозрачно поднимаем сокет перед отправкой
                 await asyncio.gather(
                     self._ensure_channel_ready(self.db1),
                     self._ensure_channel_ready(self.db2),
@@ -420,6 +437,9 @@ class ClientSession:
 
                 if self.db1.alive and self.db1.writer and not self.db1.writer.is_closing():
                     try:
+                        if ctx is not None:
+                            ctx.db1_sent_at = time.perf_counter()
+                            self.stats.db1.record_request()
                         self.db1.writer.write(packet)
                         await self.db1.writer.drain()
                     except (ConnectionResetError, BrokenPipeError, OSError) as e:
@@ -430,6 +450,9 @@ class ClientSession:
 
                 if self.db2.alive and self.db2.writer and not self.db2.writer.is_closing():
                     try:
+                        if ctx is not None:
+                            ctx.db2_sent_at = time.perf_counter()
+                            self.stats.db2.record_request()
                         self.db2.writer.write(packet)
                         await self.db2.writer.drain()
                     except (ConnectionResetError, BrokenPipeError, OSError) as e:
@@ -444,7 +467,6 @@ class ClientSession:
                 was_idle = ch.idle_closed
                 if ch.name in self._skip_reconnect_sleep or was_idle:
                     self._skip_reconnect_sleep.discard(ch.name)
-                    # Небольшая пауза 50 мс, чтобы сервер успел завершить закрытие старого сокета
                     await asyncio.sleep(0.05)
                 else:
                     delay = self.runtime_cfg.reconnect_timeout + random.uniform(0.0, 0.5)

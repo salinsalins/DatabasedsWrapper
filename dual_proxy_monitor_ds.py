@@ -11,9 +11,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger("DualProxyMonitorDS")
 
+DS_VERSION = "1.3.0"
+
 
 class DualProxyMonitor(Device):
-    # Tango Device Server для мониторинга и управления GIOP Dual Proxy
+    # Tango Device Server для мониторинга, статистики и управления GIOP Dual Proxy
 
     StatusFilePath = device_property(
         dtype=str,
@@ -32,13 +34,30 @@ class DualProxyMonitor(Device):
         self._db1_alive = True
         self._db2_alive = True
         self._proxy_status_msg = "Initialized (waiting for proxy status update)"
+        self._proxy_version = "unknown"
 
         self.set_change_event("DB1_Alive", True, False)
         self.set_change_event("DB2_Alive", True, False)
         self.set_change_event("ProxyStatusMessage", True, False)
+        self.set_change_event("ProxyVersion", True, False)
 
+        # Пробуем сразу считать версию при старте, если прокси уже запущен
+        self._refresh_proxy_version(silent=True)
         self._update_device_state()
-        logger.info(f"Device {self.get_name()} initialized.")
+        logger.info(
+            f"Device {self.get_name()} (DS v{DS_VERSION}, proxy v{self._proxy_version}) initialized."
+        )
+
+    def _update_cached_version(self, new_version: str | None):
+        if not new_version:
+            return
+        ver = str(new_version).strip()
+        if ver and ver != self._proxy_version:
+            old_ver = self._proxy_version
+            self._proxy_version = ver
+            self.push_change_event("ProxyVersion", self._proxy_version)
+            if old_ver != "unknown":
+                logger.info(f"Detected proxy version change: {old_ver} -> {self._proxy_version}")
 
     def _send_proxy_cmd(self, payload: dict) -> str:
         data = json.dumps(payload).encode("utf-8")
@@ -48,8 +67,33 @@ class DualProxyMonitor(Device):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
-            return resp.read().decode("utf-8")
+        try:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                raw_text = resp.read().decode("utf-8")
+        except Exception as e:
+            raise RuntimeError(f"Failed to query {self.ProxyControlUrl}: {e}") from e
+
+        # Автоматически обновляем ProxyVersion из любого ответа прокси, где она присутствует
+        try:
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, dict) and "proxy_version" in parsed:
+                self._update_cached_version(parsed["proxy_version"])
+        except json.JSONDecodeError:
+            pass
+
+        return raw_text
+
+    def _refresh_proxy_version(self, silent: bool = False) -> str:
+        try:
+            self._send_proxy_cmd({"cmd": "version"})
+        except Exception as e:
+            if not silent:
+                logger.warning(f"Unable to read proxy version from {self.ProxyControlUrl}: {e}")
+        return self._proxy_version
+
+    def _fetch_stats(self) -> dict:
+        raw = self._send_proxy_cmd({"cmd": "stats"})
+        return json.loads(raw).get("stats", {})
 
     def _update_device_state(self):
         if not self._db1_alive and not self._db2_alive:
@@ -116,6 +160,76 @@ class DualProxyMonitor(Device):
         if changed:
             self.push_change_event("ProxyStatusMessage", self._proxy_status_msg)
 
+    @attribute(
+        dtype=str,
+        access=AttrWriteType.READ,
+        label="Proxy Version",
+        doc="Актуальная версия запущенного экземпляра GIOP Dual Proxy (только чтение)",
+    )
+    def ProxyVersion(self) -> str:
+        return self._refresh_proxy_version(silent=True)
+
+    @attribute(
+        dtype=str,
+        access=AttrWriteType.READ,
+        label="DS Version",
+        doc="Версия Tango Device Server мониторинга",
+    )
+    def DSVersion(self) -> str:
+        return DS_VERSION
+
+    @attribute(
+        dtype=float,
+        access=AttrWriteType.READ,
+        unit="ms",
+        format="%8.3f",
+        label="DB1 Avg Latency",
+        doc="Среднее время ответа DB1 по скользящему окну (мс)",
+    )
+    def DB1_AvgLatencyMs(self) -> float:
+        st = self._fetch_stats().get("DB1", {}).get("window", {})
+        val = st.get("avg_ms")
+        return float(val) if val is not None else -1.0
+
+    @attribute(
+        dtype=float,
+        access=AttrWriteType.READ,
+        unit="ms",
+        format="%8.3f",
+        label="DB2 Avg Latency",
+        doc="Среднее время ответа DB2 по скользящему окну (мс)",
+    )
+    def DB2_AvgLatencyMs(self) -> float:
+        st = self._fetch_stats().get("DB2", {}).get("window", {})
+        val = st.get("avg_ms")
+        return float(val) if val is not None else -1.0
+
+    @attribute(
+        dtype=float,
+        access=AttrWriteType.READ,
+        unit="ms",
+        format="%8.3f",
+        label="DB1 P95 Latency",
+        doc="95-й перцентиль времени ответа DB1 (мс)",
+    )
+    def DB1_P95LatencyMs(self) -> float:
+        st = self._fetch_stats().get("DB1", {}).get("window", {})
+        val = st.get("p95_ms")
+        return float(val) if val is not None else -1.0
+
+    @attribute(
+        dtype=float,
+        access=AttrWriteType.READ,
+        unit="ms",
+        format="%8.3f",
+        label="DB2 P95 Latency",
+        doc="95-й перцентиль времени ответа DB2 (мс)",
+    )
+    def DB2_P95LatencyMs(self) -> float:
+        st = self._fetch_stats().get("DB2", {}).get("window", {})
+        val = st.get("p95_ms")
+        return float(val) if val is not None else -1.0
+
     @command(doc_in="Сбросить состояние атрибутов в номинальное (True/ON)")
     def ResetStatus(self):
         self._db1_alive = True
@@ -150,6 +264,29 @@ class DualProxyMonitor(Device):
     )
     def GetProxyStatus(self) -> str:
         return self._send_proxy_cmd({"cmd": "status"})
+
+    @command(
+        dtype_out=str,
+        doc_out="Версия работающего прокси (JSON)",
+    )
+    def GetProxyVersion(self) -> str:
+        return self._send_proxy_cmd({"cmd": "version"})
+
+    @command(
+        dtype_out=str,
+        doc_out="Подробная статистика времени ответа DB1 и DB2 (JSON)",
+    )
+    def GetLatencyStats(self) -> str:
+        return self._send_proxy_cmd({"cmd": "stats"})
+
+    @command(
+        dtype_in=str,
+        dtype_out=str,
+        doc_in="Сбросить счётчики задержек: ALL, DB1 или DB2",
+        doc_out="JSON-ответ прокси",
+    )
+    def ResetLatencyStats(self, target: str) -> str:
+        return self._send_proxy_cmd({"cmd": "reset_stats", "target": target})
 
 
 if __name__ == "__main__":

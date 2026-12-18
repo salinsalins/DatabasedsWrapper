@@ -2,14 +2,16 @@ import asyncio
 import json
 import logging
 
+from config import PROXY_VERSION
 from monitor import ProxyMonitor
 from session import ClientSession, RuntimeConfig
+from stats import ProxyStats
 
 logger = logging.getLogger("TangoDualProxy")
 
 
 class ControlServer:
-    # Локальный HTTP/JSON сервер управления работающим прокси (без внешних зависимостей)
+    # Локальный HTTP/JSON сервер управления работающим прокси и чтения статистики
     def __init__(
         self,
         host: str,
@@ -18,6 +20,7 @@ class ControlServer:
         runtime_cfg: RuntimeConfig,
         active_sessions: set[ClientSession],
         shutdown_event: asyncio.Event,
+        stats: ProxyStats,
     ):
         self.host = host
         self.port = port
@@ -25,11 +28,13 @@ class ControlServer:
         self.runtime_cfg = runtime_cfg
         self.active_sessions = active_sessions
         self.shutdown_event = shutdown_event
+        self.stats = stats
         self.server: asyncio.AbstractServer | None = None
 
     def _get_status_payload(self) -> dict:
         return {
             "ok": True,
+            "proxy_version": PROXY_VERSION,
             "forced_db": self.runtime_cfg.forced_db,
             "active_sessions": len(self.active_sessions),
             "timeouts": {
@@ -39,6 +44,14 @@ class ControlServer:
                 "reconnect": self.runtime_cfg.reconnect_timeout,
             },
             "servers": self.monitor.state,
+            "latency_stats": self.stats.to_dict(),
+        }
+
+    def _get_stats_payload(self) -> dict:
+        return {
+            "ok": True,
+            "proxy_version": PROXY_VERSION,
+            "stats": self.stats.to_dict(),
         }
 
     async def _execute_command(self, payload: dict) -> tuple[int, dict]:
@@ -46,6 +59,20 @@ class ControlServer:
 
         if cmd == "status":
             return 200, self._get_status_payload()
+
+        if cmd == "stats":
+            return 200, self._get_stats_payload()
+
+        if cmd == "reset_stats":
+            target = str(payload.get("target", "ALL")).strip().upper()
+            if target not in ("ALL", "DB1", "DB2"):
+                return 400, {"ok": False, "error": "target must be ALL, DB1, or DB2"}
+            self.stats.reset(target)
+            logger.info(f"[CONTROL] Latency statistics reset for {target}")
+            return 200, {"ok": True, "reset_target": target}
+
+        if cmd == "version":
+            return 200, {"ok": True, "proxy_version": PROXY_VERSION}
 
         if cmd == "force_db":
             target = str(payload.get("target", "")).strip().upper()
@@ -85,7 +112,7 @@ class ControlServer:
         if cmd == "sync_tango":
             await self.monitor.flush_to_tango()
             logger.info("[CONTROL] Manual Tango status sync executed")
-            return 200, {"ok": True, "synced": True}
+            return 200, {"ok": True, "synced": True, "proxy_version": PROXY_VERSION}
 
         if cmd == "shutdown":
             logger.warning("[CONTROL] Shutdown command received. Stopping proxy...")
@@ -95,7 +122,17 @@ class ControlServer:
         return 400, {
             "ok": False,
             "error": f"Unknown command '{cmd}'",
-            "supported": ["status", "force_db", "reconnect", "set_timeouts", "sync_tango", "shutdown"],
+            "supported": [
+                "status",
+                "stats",
+                "reset_stats",
+                "version",
+                "force_db",
+                "reconnect",
+                "set_timeouts",
+                "sync_tango",
+                "shutdown",
+            ],
         }
 
     async def _send_http_json(self, writer: asyncio.StreamWriter, status_code: int, body_dict: dict):
@@ -135,6 +172,14 @@ class ControlServer:
                 await self._send_http_json(writer, 200, self._get_status_payload())
                 return
 
+            if method == "GET" and path == "/stats":
+                await self._send_http_json(writer, 200, self._get_stats_payload())
+                return
+
+            if method == "GET" and path == "/version":
+                await self._send_http_json(writer, 200, {"ok": True, "proxy_version": PROXY_VERSION})
+                return
+
             if method == "POST" and path == "/command":
                 try:
                     payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
@@ -146,18 +191,28 @@ class ControlServer:
                 await self._send_http_json(writer, code, resp)
                 return
 
-            await self._send_http_json(writer, 404, {"ok": False, "error": "Use GET /status or POST /command"})
+            await self._send_http_json(
+                writer,
+                404,
+                {"ok": False, "error": "Use GET /status, GET /stats, GET /version or POST /command"},
+            )
         except Exception as e:
             logger.error(f"[CONTROL] Request error: {e}")
+            try:
+                if not writer.is_closing():
+                    await self._send_http_json(writer, 500, {"ok": False, "error": str(e)})
+            except Exception:
+                pass
         finally:
             if not writer.is_closing():
                 writer.close()
+                await writer.wait_closed()
 
     async def start(self):
         self.server = await asyncio.start_server(
             self._handle_client, self.host, self.port, reuse_address=True
         )
-        logger.info(f"Control API listening on http://{self.host}:{self.port}")
+        logger.info(f"Control API v{PROXY_VERSION} listening on http://{self.host}:{self.port}")
 
     async def stop(self):
         if self.server:

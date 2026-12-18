@@ -5,6 +5,7 @@ import os
 import time
 
 from config import (
+    PROXY_VERSION,
     TANGO_ATTR_DB1_ALIVE,
     TANGO_ATTR_DB2_ALIVE,
     TANGO_ATTR_STATUS_MSG,
@@ -22,7 +23,7 @@ logger = logging.getLogger("TangoDualProxy")
 
 
 class TangoNotifier:
-    # Синхронный клиент для записи статуса БД в атрибуты Tango Device Server
+    # Синхронный клиент для отправки аварийных изменений статуса DB1/DB2 в Tango Device Server
     def __init__(self, device_name: str):
         self.device_name = device_name
         self.proxy = None
@@ -53,10 +54,11 @@ class TangoNotifier:
 
             if attrs:
                 dev.write_attributes(attrs)
-            logger.info(f"Updated Tango attributes on {self.device_name}: DB1={db1_alive}, DB2={db2_alive}")
+            logger.info(
+                f"Updated Tango attributes on {self.device_name}: DB1={db1_alive}, DB2={db2_alive}"
+            )
             return True
         except Exception as e:
-            # Сбрасываем кэш прокси при ошибке, чтобы при следующей попытке переподключиться заново
             self.proxy = None
             logger.warning(f"Failed to write Tango attributes to {self.device_name}: {e}")
             return False
@@ -64,9 +66,15 @@ class TangoNotifier:
 
 class ProxyMonitor:
     # Агрегирует состояние DB1/DB2 по всем сессиям и синхронизирует статус с Tango и JSON-файлом
-    def __init__(self, status_file: str | None = None, tango_notifier: TangoNotifier | None = None):
+    def __init__(
+        self,
+        status_file: str | None = None,
+        tango_notifier: TangoNotifier | None = None,
+        proxy_version: str = PROXY_VERSION,
+    ):
         self.status_file = status_file
         self.tango_notifier = tango_notifier
+        self.proxy_version = proxy_version
         self.dirty = False
         self._push_in_progress = False
         self.state = {
@@ -79,6 +87,7 @@ class ProxyMonitor:
         if not self.status_file:
             return
         payload = {
+            "proxy_version": self.proxy_version,
             "timestamp": time.time(),
             "both_dead": (self.state["DB1"]["alive"] is False and self.state["DB2"]["alive"] is False),
             "servers": self.state,
@@ -126,7 +135,6 @@ class ProxyMonitor:
             pass
 
     async def periodic_sync_loop(self):
-        # Фоновая задача: повторяет отправку статуса в Tango, если предыдущая попытка сорвалась
         while True:
             await asyncio.sleep(TANGO_SYNC_INTERVAL)
             if self.dirty:

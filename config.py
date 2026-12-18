@@ -1,9 +1,11 @@
-# Конфигурация прокси-сервера, таймаутов, API управления и уведомлений Tango
+# Версия прокси-сервера
+PROXY_VERSION = "1.14.0"
 
+# Конфигурация прокси-сервера, таймаутов, API управления и уведомлений Tango
 PROXY_HOST = "0.0.0.0"
 PROXY_PORT = 10001
 
-# Локальный HTTP API для внешнего управления работающим прокси
+# Локальный HTTP API для внешнего управления и чтения статистики
 CONTROL_ENABLED = True
 CONTROL_HOST = "127.0.0.1"
 CONTROL_PORT = 10003
@@ -19,7 +21,10 @@ DB1_MAX_TIMEOUT = 3.0
 DB2_MAX_TIMEOUT = 3.0
 RECONNECT_TIMEOUT = 5.0
 
-# Настройки уведомлений в Tango
+# Настройки сбора статистики времени ответа (скользящее окно последних N замеров на сервер)
+STATS_WINDOW_SIZE = 1000
+
+# Настройки уведомлений в Tango (только аварийные статусы БД; версия читается самим Tango-сервером)
 TANGO_NOTIFY_ENABLED = True
 TANGO_DEVICE_NAME = "sys/dual_proxy/1"
 TANGO_ATTR_DB1_ALIVE = "DB1_Alive"

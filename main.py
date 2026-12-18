@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import logging
 
@@ -7,6 +8,8 @@ from config import (
     CONTROL_PORT,
     PROXY_HOST,
     PROXY_PORT,
+    PROXY_VERSION,
+    STATS_WINDOW_SIZE,
     STATUS_FILE_PATH,
     TANGO_DEVICE_NAME,
     TANGO_NOTIFY_ENABLED,
@@ -14,6 +17,7 @@ from config import (
 from control import ControlServer
 from monitor import ProxyMonitor, TangoNotifier
 from session import ClientSession, RuntimeConfig
+from stats import ProxyStats
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,8 +29,13 @@ logger = logging.getLogger("TangoDualProxy")
 
 async def main():
     tango_notifier = TangoNotifier(TANGO_DEVICE_NAME) if TANGO_NOTIFY_ENABLED else None
-    monitor = ProxyMonitor(status_file=STATUS_FILE_PATH, tango_notifier=tango_notifier)
+    monitor = ProxyMonitor(
+        status_file=STATUS_FILE_PATH,
+        tango_notifier=tango_notifier,
+        proxy_version=PROXY_VERSION,
+    )
     runtime_cfg = RuntimeConfig()
+    stats = ProxyStats(window_size=STATS_WINDOW_SIZE)
     active_sessions: set[ClientSession] = set()
     shutdown_event = asyncio.Event()
 
@@ -41,16 +50,17 @@ async def main():
             runtime_cfg,
             active_sessions,
             shutdown_event,
+            stats,
         )
         await control_server.start()
 
     server = await asyncio.start_server(
-        lambda r, w: ClientSession(r, w, monitor, runtime_cfg, active_sessions).run(),
+        lambda r, w: ClientSession(r, w, monitor, runtime_cfg, active_sessions, stats).run(),
         PROXY_HOST,
         PROXY_PORT,
         reuse_address=True
     )
-    logger.info(f"Dual proxy started on {PROXY_HOST}:{PROXY_PORT}")
+    logger.info(f"Dual proxy v{PROXY_VERSION} started on {PROXY_HOST}:{PROXY_PORT}")
 
     try:
         async with server:
@@ -59,11 +69,20 @@ async def main():
         sync_task.cancel()
         if control_server:
             await control_server.stop()
-        logger.info("Dual proxy stopped.")
+        logger.info(f"Dual proxy v{PROXY_VERSION} stopped.")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Tango GIOP Dual Proxy")
+    parser.add_argument(
+        "-v",
+        "--version",
+        action="version",
+        version=f"TangoDualProxy {PROXY_VERSION}",
+    )
+    parser.parse_args()
+
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        logger.info("Proxy stopped by keyboard interrupt.")
+        logger.info(f"Proxy v{PROXY_VERSION} stopped by keyboard interrupt.")
