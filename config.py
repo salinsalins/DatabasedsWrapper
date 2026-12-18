@@ -1,5 +1,5 @@
 # Версия прокси-сервера
-PROXY_VERSION = "1.14.0"
+PROXY_VERSION = "1.15.0"
 
 # Конфигурация прокси-сервера, таймаутов, API управления и уведомлений Tango
 PROXY_HOST = "0.0.0.0"
@@ -24,12 +24,10 @@ RECONNECT_TIMEOUT = 5.0
 # Настройки сбора статистики времени ответа (скользящее окно последних N замеров на сервер)
 STATS_WINDOW_SIZE = 1000
 
-# Настройки уведомлений в Tango (только аварийные статусы БД; версия читается самим Tango-сервером)
+# Настройки уведомлений в Tango: прокси вызывает команду UpgradeStatus у Device Server
 TANGO_NOTIFY_ENABLED = True
 TANGO_DEVICE_NAME = "sys/dual_proxy/1"
-TANGO_ATTR_DB1_ALIVE = "DB1_Alive"
-TANGO_ATTR_DB2_ALIVE = "DB2_Alive"
-TANGO_ATTR_STATUS_MSG = "ProxyStatusMessage"
+TANGO_CMD_UPGRADE_STATUS = "UpgradeStatus"
 TANGO_SYNC_INTERVAL = 10.0
 
 # Локальный статусный файл в RAM-диске (оставьте None, чтобы отключить)
